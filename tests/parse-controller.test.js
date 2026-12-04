@@ -20,11 +20,11 @@ describe('Parse Controller', () => {
         });
 
         const req = {
+            user: { id: 7, email: 'owner@example.com' },
             file: {
-                path: 'uploads/sample.pdf',
+                buffer: Buffer.from('%PDF-1.4'),
                 mimetype: 'application/pdf',
                 originalname: 'sample.pdf',
-                filename: 'resume-sample.pdf',
                 size: 123
             }
         };
@@ -37,6 +37,9 @@ describe('Parse Controller', () => {
         const next = jest.fn();
 
         await parseController.parseResume(req, res, next);
+
+        // The service is always scoped to the logged-in user
+        expect(parseService.parseAndSaveResume).toHaveBeenCalledWith(req.file, 7);
 
         expect(res.status).toHaveBeenCalledWith(200);
 

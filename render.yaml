@@ -22,6 +22,9 @@ services:
         sync: false
       - key: DB_PASSWORD
         sync: false
+      # Signs login tokens. Render generates a random value; changing it logs every user out.
+      - key: JWT_SECRET
+        generateValue: true
       # Without this key the service uses only the rule-based parser.
       - key: GROQ_API_KEY
         sync: false

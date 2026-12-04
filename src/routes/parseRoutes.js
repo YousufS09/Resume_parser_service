@@ -3,6 +3,10 @@ const router = express.Router();
 const uploadMiddleware = require('../middlewares/uploadMiddleware');
 const { createRateLimiter } = require('../middlewares/rateLimit');
 const parseController = require('../controllers/parseController');
+const { requireAuth } = require('../middlewares/authMiddleware');
+
+// Every resume route needs a logged-in user; each user only sees their own resumes
+router.use(requireAuth);
 
 // Limits requests that write files or call the LLM (default: 30 per IP per 15 minutes)
 const writeLimiter = createRateLimiter({
@@ -27,6 +31,9 @@ router.get('/resumes', parseController.getParsedResumes);
 
 // GET /api/parse/resumes/:id - Fetches one parsed resume by id
 router.get('/resumes/:id', parseController.getParsedResumeById);
+
+// PUT /api/parse/resumes/:id - Saves manually corrected parsed data (same shape as the "data" field)
+router.put('/resumes/:id', parseController.updateParsedResume);
 
 // GET /api/parse/resumes/:id/file - Downloads the original uploaded file
 router.get('/resumes/:id/file', parseController.downloadResumeFile);

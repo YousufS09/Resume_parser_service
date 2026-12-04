@@ -4,6 +4,7 @@ const multer = require('multer');
 require('dotenv').config();
 
 const parseRoutes = require('./routes/parseRoutes');
+const authRoutes = require('./routes/authRoutes');
 
 const app = express();
 
@@ -37,19 +38,12 @@ function isLocalDevOrigin(origin) {
   }
 }
 
-function isNetlifyOrigin(origin) {
-  try {
-    const parsedOrigin = new URL(origin);
-    return process.env.NODE_ENV === 'production' && parsedOrigin.hostname.endsWith('.netlify.app');
-  } catch (error) {
-    return false;
-  }
-}
-
+// Production accepts only the exact origins in ALLOWED_ORIGINS. A wildcard such as *.netlify.app would let
+// any site deployed on Netlify call this API from a visitor's browser.
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin) || isLocalDevOrigin(origin) || isNetlifyOrigin(origin)) {
+      if (!origin || allowedOrigins.includes(origin) || isLocalDevOrigin(origin)) {
         callback(null, true);
         return;
       }
@@ -60,12 +54,15 @@ app.use(
     },
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
+    // Lets the frontend read the original file name when downloading
+    exposedHeaders: ['Content-Disposition'],
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Routes
+app.use('/api/auth', authRoutes);
 app.use('/api/parse', parseRoutes);
 
 // Basic health check route

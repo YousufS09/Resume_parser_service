@@ -6,7 +6,7 @@ Parsing uses the Groq LLM API (Llama 3.1) when `GROQ_API_KEY` is set. If the key
 
 ## Tech stack
 
-Node.js, Express 5, PostgreSQL (`pg`), Multer, pdf-parse, Mammoth, Groq API, Jest, Supertest.
+Node.js, Express 5, PostgreSQL (`pg`), JWT (`jsonwebtoken`), bcryptjs, Multer, pdf-parse, Mammoth, Groq API, Jest, Supertest.
 
 ## Setup
 
@@ -23,7 +23,7 @@ Node.js, Express 5, PostgreSQL (`pg`), Multer, pdf-parse, Mammoth, Groq API, Jes
    psql "postgresql://USER:PASSWORD@localhost:5432/resume_parser_db" -f db/schema.sql
    ```
 
-3. Copy `.env.example` to `.env` and fill in `DB_URL` (and `GROQ_API_KEY` if you want LLM parsing).
+3. Copy `.env.example` to `.env` and fill in `DB_URL`, `JWT_SECRET` (and `GROQ_API_KEY` if you want LLM parsing).
 
 4. Start the server:
 
@@ -33,6 +33,8 @@ Node.js, Express 5, PostgreSQL (`pg`), Multer, pdf-parse, Mammoth, Groq API, Jes
    ```
 
 The API listens on `PORT` (default `3000`). Health check: `GET /health`.
+
+On every start the server applies the idempotent changes in [`src/config/migrate.js`](src/config/migrate.js) (user accounts, resume ownership, file storage), so no manual migration is needed after `db/schema.sql`.
 
 ## Environment variables
 
@@ -48,10 +50,23 @@ The API listens on `PORT` (default `3000`). Health check: `GET /health`.
 | `GROQ_MAX_RESUME_CHARS` | no | Resume text sent to Groq is cut to this length. Default `30000`. |
 | `UPLOAD_DIR` | no | Where uploaded files are stored. Default `./uploads`. |
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | no | Upload/parse requests per IP per window. Default 30 per 15 minutes. `0` disables. |
+| `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS` | no | Login/register attempts per IP per window. Default 20 per 15 minutes. |
 
 ## API
 
-All routes are under `/api/parse`. Errors are returned as `{ "error": { "message": "..." } }`.
+Errors are returned as `{ "error": { "message": "..." } }`.
+
+### Accounts (`/api/auth`)
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/register` | Body `{ email, password, fullName? }`. Password: 8 to 72 characters. Returns `{ user, token }`; `409` if the email is taken. |
+| `POST` | `/login` | Body `{ email, password }`. Returns `{ user, token }`; `401` if wrong. |
+| `GET` | `/me` | Returns the logged-in user. |
+
+### Resumes (`/api/parse`)
+
+Every route needs `Authorization: Bearer <token>` (`401` otherwise). Each user sees only their own resumes; another user's resume id returns `404`.
 
 | Method | Path | Description |
 | --- | --- | --- |
@@ -61,7 +76,8 @@ All routes are under `/api/parse`. Errors are returned as `{ "error": { "message
 | `POST` | `/resumes/:id/reparse` | Parse the stored file again and replace the saved result. |
 | `GET` | `/resumes` | List parsed resumes. Optional `?limit=` and `?offset=`. Response includes `pagination.total`. |
 | `GET` | `/resumes/:id` | Get one parsed resume. |
-| `GET` | `/resumes/:id/file` | Download the original file. `410` if the file is no longer on disk. |
+| `PUT` | `/resumes/:id` | Save corrected data. Body has the same shape as the `data` field (`personalInfo`, `skills`, `experience`, `education`, `projects`, `certifications`). `personalInfo.name` is required. Lists replace the stored ones. `409` if the email belongs to another of your candidates. |
+| `GET` | `/resumes/:id/file` | Download the original file. `410` only for old uploads whose file was on a disk that was wiped. |
 | `DELETE` | `/resumes/:id` | Delete the resume and its file. The candidate is deleted too if no other resume belongs to them. |
 
 Upload rules: PDF or DOCX only, 5 MB maximum. Files that contain no readable text (scanned or image-only PDFs) are rejected with `422`.
@@ -72,7 +88,21 @@ Upload rules: PDF or DOCX only, 5 MB maximum. Files that contain no readable tex
 
 ## Database
 
-The schema is in [`db/schema.sql`](db/schema.sql) (schema `resume_parser`). Candidates are unique by email: parsing a new resume with an existing email updates that candidate.
+The base schema is in [`db/schema.sql`](db/schema.sql) (schema `resume_parser`); [`src/config/migrate.js`](src/config/migrate.js) adds to it on start.
+
+- `app_user` holds accounts (bcrypt password hashes).
+- `resume.user_id` and `candidate.user_id` record the owner. Candidates are unique by email within one user: parsing a new resume with an email you already have updates that candidate.
+- Uploaded files are stored in `resume.file_data` (`bytea`), so they survive redeploys.
+
+### Resumes uploaded before accounts existed
+
+They have no owner and are hidden from everyone. To give them to an account (register it in the app first):
+
+```bash
+npm run assign-legacy -- you@example.com
+```
+
+Their files were stored on disk, so on Render they may already be gone (download and re-parse return `410`); the parsed data is kept.
 
 ## Tests
 
@@ -91,6 +121,6 @@ CI (`.github/workflows/backend-ci.yml`) starts a PostgreSQL container, loads the
 
 ## Known limitations
 
-- There is no authentication: anyone who can reach the API can read and delete candidate data.
-- Uploaded files are stored on the local disk. On hosts with ephemeral disks (such as Render), files are lost on redeploy; parsed data in the database is kept, but download and re-parse return `410`.
+- Tokens are stored by the frontend in `localStorage` and cannot be revoked before they expire (default 7 days). Logging out only removes the token from the browser.
+- Scanned or image-only PDFs are not supported (no OCR).
 - Rate limiting is in memory, so limits apply per server instance.

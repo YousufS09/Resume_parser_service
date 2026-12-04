@@ -1,12 +1,13 @@
 {
   "name": "resume_parser_service",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Resume parsing API: uploads PDF/DOCX resumes, extracts structured data, stores it in PostgreSQL",
+  "main": "src/server.js",
   "scripts": {
     "test": "jest",
     "start": "node src/server.js",
-    "dev": "nodemon src/server.js"
+    "dev": "nodemon src/server.js",
+    "assign-legacy": "node scripts/assign-legacy-resumes.js"
   },
   "keywords": [],
   "author": "",
@@ -19,9 +20,11 @@
     ]
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
     "mammoth": "^1.12.0",
     "multer": "^2.2.0",
     "pdf-parse": "^1.1.1",

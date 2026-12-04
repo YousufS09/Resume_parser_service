@@ -603,37 +603,39 @@ const parseResumeWithGroq = async (plainText) => {
 // Text extraction
 // ---------------------------------------------------------------------------
 
-const toPlainText = async (filePath, mimeType) => {
+// source is the file contents (Buffer) or a path to the file on disk
+const toPlainText = async (source, mimeType) => {
+  if (mimeType !== MIME_PDF && mimeType !== MIME_DOCX) {
+    throw createHttpError(415, 'Unsupported file type. Only PDF and DOCX files can be parsed.');
+  }
+
+  const buffer = Buffer.isBuffer(source) ? source : await fs.readFile(source);
+
   if (mimeType === MIME_PDF) {
-    const buffer = await fs.readFile(filePath);
     const parsed = await pdfParse(buffer);
     return normalizeWhitespace(parsed.text || '');
   }
 
-  if (mimeType === MIME_DOCX) {
-    const result = await mammoth.extractRawText({ path: filePath });
-    return normalizeWhitespace(result.value || '');
-  }
-
-  throw createHttpError(415, 'Unsupported file type. Only PDF and DOCX files can be parsed.');
+  const result = await mammoth.extractRawText({ buffer });
+  return normalizeWhitespace(result.value || '');
 };
 
 /**
- * Extracts structured data from a resume file.
+ * Extracts structured data from a resume file (Buffer or file path).
  * Throws a 422 error if no text can be read (corrupt, encrypted, or image-only file)
  * instead of saving a placeholder candidate.
  */
-exports.extractResumeData = async (filePath, mimeType) => {
+exports.extractResumeData = async (source, mimeType) => {
   let plainText;
 
   try {
-    plainText = await toPlainText(filePath, mimeType);
+    plainText = await toPlainText(source, mimeType);
   } catch (error) {
     if (error.status) {
       throw error;
     }
 
-    console.warn(`Text extraction failed for ${filePath}:`, error.message);
+    console.warn('Text extraction failed:', error.message);
     throw createHttpError(422, 'The file could not be read. It may be corrupt, password protected, or not a valid document.');
   }
 
@@ -643,6 +645,7 @@ exports.extractResumeData = async (filePath, mimeType) => {
 
   const ruleBasedData = buildParsedDataFromText(plainText);
   let parsedData = ruleBasedData;
+  let parser = 'rules';
 
   if (!process.env.GROQ_API_KEY) {
     console.warn('GROQ_API_KEY is not configured; using rule-based resume parser.');
@@ -651,6 +654,7 @@ exports.extractResumeData = async (filePath, mimeType) => {
       const groqParsedData = await parseResumeWithGroq(plainText);
       console.log('Resume parsed with Groq LLM.');
       parsedData = sanitizeParsedResume(groqParsedData, ruleBasedData);
+      parser = 'groq';
     } catch (error) {
       const limitHint = [402, 429].includes(error.status) ? ' Groq API limit/quota may be reached.' : '';
       console.warn(`Groq resume parsing failed.${limitHint} Falling back to rule-based parser: ${error.message}`);
@@ -660,6 +664,8 @@ exports.extractResumeData = async (filePath, mimeType) => {
   return {
     ...parsedData,
     confidenceScore: computeConfidenceScore(parsedData),
+    // Which parser produced the result: 'groq' (LLM) or 'rules' (built-in fallback)
+    parser,
   };
 };
 
@@ -683,9 +689,11 @@ const withDbTransaction = async (callback) => {
   }
 };
 
-const insertCandidate = async (client, personalInfo) => {
+// Candidates are matched by email within one user's data only (unique index on user_id, email).
+const insertCandidate = async (client, personalInfo, userId) => {
   const query = `
     INSERT INTO candidate (
+      user_id,
       full_name,
       email,
       phone_number,
@@ -697,8 +705,8 @@ const insertCandidate = async (client, personalInfo) => {
       created_at,
       updated_at
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
-    ON CONFLICT (email)
+    VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+    ON CONFLICT (user_id, email)
     DO UPDATE SET
       full_name = EXCLUDED.full_name,
       phone_number = EXCLUDED.phone_number,
@@ -708,22 +716,26 @@ const insertCandidate = async (client, personalInfo) => {
       current_location = EXCLUDED.current_location,
       summary = EXCLUDED.summary,
       updated_at = NOW()
-    RETURNING *
+    RETURNING *, (xmax = 0) AS inserted
   `;
 
-  const result = await client.query(query, [
-    clip(personalInfo.name, 255) || 'Unknown Candidate',
-    clip(personalInfo.email, 255)?.toLowerCase() || null,
-    clip(personalInfo.phone, 20),
-    clip(personalInfo.linkedin, 500),
-    clip(personalInfo.github, 500),
-    clip(personalInfo.portfolio, 500),
-    clip(personalInfo.location, 255),
-    toText(personalInfo.summary),
-  ]);
+  // inserted is true for a new candidate, false when the email matched an existing one
+  const result = await client.query(query, [...candidateValues(personalInfo), userId]);
 
   return result.rows[0];
 };
+
+// Values for candidate columns full_name .. summary, in that order
+const candidateValues = (personalInfo) => [
+  clip(personalInfo.name, 255) || 'Unknown Candidate',
+  clip(personalInfo.email, 255)?.toLowerCase() || null,
+  clip(personalInfo.phone, 20),
+  clip(personalInfo.linkedin, 500),
+  clip(personalInfo.github, 500),
+  clip(personalInfo.portfolio, 500),
+  clip(personalInfo.location, 255),
+  toText(personalInfo.summary),
+];
 
 const clearCandidateParsedDetails = async (client, candidateId) => {
   await client.query('DELETE FROM candidate_skill WHERE candidate_id = $1', [candidateId]);
@@ -733,14 +745,17 @@ const clearCandidateParsedDetails = async (client, candidateId) => {
   await client.query('DELETE FROM certification WHERE candidate_id = $1', [candidateId]);
 };
 
-const insertResume = async (client, file) => {
+// file_data is left out on purpose: list and detail queries must not load file contents.
+const RESUME_COLUMNS = 'resume_id, user_id, candidate_id, file_name, file_path, file_type, file_size, uploaded_at';
+
+const insertResume = async (client, file, userId) => {
   const result = await client.query(
     `
-      INSERT INTO resume (candidate_id, file_name, file_path, file_type, uploaded_at)
-      VALUES (NULL, $1, $2, $3, NOW())
-      RETURNING *
+      INSERT INTO resume (user_id, candidate_id, file_name, file_path, file_type, file_data, file_size, uploaded_at)
+      VALUES ($1, NULL, $2, NULL, $3, $4, $5, NOW())
+      RETURNING ${RESUME_COLUMNS}
     `,
-    [clip(file.originalname, 255), file.path, toStoredFileType(file.mimetype)]
+    [userId, clip(file.originalname, 255), toStoredFileType(file.mimetype), file.buffer, file.size ?? file.buffer.length]
   );
 
   return result.rows[0];
@@ -1023,16 +1038,43 @@ const buildParsedResumes = async (client, resumeRows) => {
     .filter(Boolean);
 };
 
-const findResumeRow = async (client, resumeId) => {
-  const result = await client.query('SELECT * FROM resume WHERE resume_id = $1 LIMIT 1', [resumeId]);
+// Every lookup is scoped to the owner: another user's resume id behaves as if it did not exist.
+const findResumeRow = async (client, resumeId, userId) => {
+  const result = await client.query(
+    `SELECT ${RESUME_COLUMNS} FROM resume WHERE resume_id = $1 AND user_id = $2 LIMIT 1`,
+    [resumeId, userId]
+  );
   return result.rows[0] || null;
 };
 
-const loadParsedResume = async (resumeId) => {
+// Returns the file contents: from the database, or from disk for resumes uploaded before files were stored in it.
+const loadResumeContents = async (resumeId, userId) => {
+  const result = await pool.query(
+    'SELECT file_data, file_path FROM resume WHERE resume_id = $1 AND user_id = $2',
+    [resumeId, userId]
+  );
+  const row = result.rows[0];
+
+  if (!row) {
+    return null;
+  }
+
+  if (row.file_data) {
+    return row.file_data;
+  }
+
+  if (await fileExists(row.file_path)) {
+    return fs.readFile(row.file_path);
+  }
+
+  return null;
+};
+
+const loadParsedResume = async (resumeId, userId) => {
   const client = await pool.connect();
 
   try {
-    const resumeRow = await findResumeRow(client, resumeId);
+    const resumeRow = await findResumeRow(client, resumeId, userId);
     if (!resumeRow || !resumeRow.candidate_id) {
       return null;
     }
@@ -1044,43 +1086,60 @@ const loadParsedResume = async (resumeId) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// Public service API
-// ---------------------------------------------------------------------------
-
-exports.saveUploadedResume = async (file) => {
-  try {
-    const insertedResume = await withDbTransaction((client) => insertResume(client, file));
-
-    return {
-      id: Number(insertedResume.resume_id),
-      originalName: file.originalname,
-      filename: insertedResume.file_name,
-      mimeType: fromStoredFileType(insertedResume.file_type),
-      size: file.size,
-      uploadedAt: insertedResume.uploaded_at,
-      candidateId: null,
-    };
-  } catch (error) {
-    // The row was not saved, so the file on disk would never be referenced
-    await removeFile(file.path);
-    throw error;
-  }
+const toResumeId = (id) => {
+  const resumeId = Number(id);
+  return Number.isInteger(resumeId) && resumeId > 0 ? resumeId : null;
 };
 
-const persistParsedResume = async (resumeRow, parsedData) => {
+// ---------------------------------------------------------------------------
+// Public service API (every function takes the logged-in user's id)
+// ---------------------------------------------------------------------------
+
+exports.saveUploadedResume = async (file, userId) => {
+  const insertedResume = await withDbTransaction((client) => insertResume(client, file, userId));
+
+  return {
+    id: Number(insertedResume.resume_id),
+    originalName: file.originalname,
+    filename: insertedResume.file_name,
+    mimeType: fromStoredFileType(insertedResume.file_type),
+    size: insertedResume.file_size,
+    uploadedAt: insertedResume.uploaded_at,
+    candidateId: null,
+  };
+};
+
+// Replaces a candidate's skills, experience, education, projects, and certifications
+const replaceCandidateDetails = async (client, candidateId, data) => {
+  await clearCandidateParsedDetails(client, candidateId);
+  await insertEducationRows(client, candidateId, normalizeObjectArray(data.education));
+  await insertExperienceRows(client, candidateId, normalizeObjectArray(data.experience));
+  await insertProjectRows(client, candidateId, normalizeObjectArray(data.projects));
+  await insertCertificationRows(client, candidateId, normalizeObjectArray(data.certifications));
+  await insertSkills(client, candidateId, normalizeStringArray(data.skills));
+};
+
+const persistParsedResume = async (resumeRow, parsedData, userId) => {
   // The job is recorded outside the main transaction so a failed parse stays visible as 'failed'
   const jobResult = await pool.query(
     "INSERT INTO parser_job (status, submitted_at) VALUES ('processing', NOW()) RETURNING job_id"
   );
   const jobId = jobResult.rows[0].job_id;
+  let candidateStatus;
 
   try {
     await withDbTransaction(async (client) => {
-      const candidateRow = await insertCandidate(client, parsedData.personalInfo || {});
+      const candidateRow = await insertCandidate(client, parsedData.personalInfo || {}, userId);
       const candidateId = candidateRow.candidate_id;
 
-      await clearCandidateParsedDetails(client, candidateId);
+      // 'new': first resume for this candidate; 'existing': the email matched another of your candidates
+      // (their stored details are replaced); 'same': a re-parse that kept the same candidate
+      candidateStatus = candidateRow.inserted
+        ? 'new'
+        : String(candidateId) === String(resumeRow.candidate_id)
+          ? 'same'
+          : 'existing';
+
       await client.query('UPDATE resume SET candidate_id = $2 WHERE resume_id = $1', [
         resumeRow.resume_id,
         candidateId,
@@ -1091,11 +1150,7 @@ const persistParsedResume = async (resumeRow, parsedData) => {
         await deleteCandidateIfUnused(client, resumeRow.candidate_id);
       }
 
-      await insertEducationRows(client, candidateId, normalizeObjectArray(parsedData.education));
-      await insertExperienceRows(client, candidateId, normalizeObjectArray(parsedData.experience));
-      await insertProjectRows(client, candidateId, normalizeObjectArray(parsedData.projects));
-      await insertCertificationRows(client, candidateId, normalizeObjectArray(parsedData.certifications));
-      await insertSkills(client, candidateId, normalizeStringArray(parsedData.skills));
+      await replaceCandidateDetails(client, candidateId, parsedData);
 
       await client.query(
         'INSERT INTO parser_result (job_id, candidate_id, confidence_score) VALUES ($1, $2, $3)',
@@ -1111,23 +1166,24 @@ const persistParsedResume = async (resumeRow, parsedData) => {
     throw error;
   }
 
-  return loadParsedResume(resumeRow.resume_id);
+  const parsedResume = await loadParsedResume(resumeRow.resume_id, userId);
+  return parsedResume && { ...parsedResume, parseInfo: { parser: parsedData.parser, candidateStatus } };
 };
 
 /**
  * Parses a stored resume. Returns the saved result when it was parsed before,
- * unless force is true (re-parse). Returns null when the resume does not exist.
+ * unless force is true (re-parse). Returns null when the resume does not exist for this user.
  */
-exports.parseUploadedResume = async (id, { force = false } = {}) => {
-  const resumeId = Number(id);
-  if (!Number.isInteger(resumeId) || resumeId <= 0) {
+exports.parseUploadedResume = async (id, userId, { force = false } = {}) => {
+  const resumeId = toResumeId(id);
+  if (!resumeId) {
     return null;
   }
 
   const client = await pool.connect();
   let resumeRow;
   try {
-    resumeRow = await findResumeRow(client, resumeId);
+    resumeRow = await findResumeRow(client, resumeId, userId);
   } finally {
     client.release();
   }
@@ -1137,49 +1193,52 @@ exports.parseUploadedResume = async (id, { force = false } = {}) => {
   }
 
   if (resumeRow.candidate_id && !force) {
-    const existingParsed = await loadParsedResume(resumeId);
+    const existingParsed = await loadParsedResume(resumeId, userId);
     if (existingParsed) {
       return existingParsed;
     }
   }
 
-  if (!(await fileExists(resumeRow.file_path))) {
+  const contents = await loadResumeContents(resumeId, userId);
+  if (!contents) {
     throw createHttpError(410, 'The original file is no longer stored on the server. Please upload it again.');
   }
 
-  const parsedData = await exports.extractResumeData(resumeRow.file_path, fromStoredFileType(resumeRow.file_type));
-  return persistParsedResume(resumeRow, parsedData);
+  const parsedData = await exports.extractResumeData(contents, fromStoredFileType(resumeRow.file_type));
+  return persistParsedResume(resumeRow, parsedData, userId);
 };
 
-exports.parseAndSaveResume = async (file) => {
-  const uploadedResume = await exports.saveUploadedResume(file);
+exports.parseAndSaveResume = async (file, userId) => {
+  const uploadedResume = await exports.saveUploadedResume(file, userId);
 
   try {
-    return await exports.parseUploadedResume(uploadedResume.id);
+    return await exports.parseUploadedResume(uploadedResume.id, userId);
   } catch (error) {
     // One-step upload+parse: do not leave an orphaned upload behind when parsing fails
     await pool
       .query('DELETE FROM resume WHERE resume_id = $1 AND candidate_id IS NULL', [uploadedResume.id])
       .catch((deleteError) => console.warn('Could not remove failed upload:', deleteError.message));
-    await removeFile(file.path);
     throw error;
   }
 };
 
-exports.getAllParsedResumes = async ({ limit, offset = 0 } = {}) => {
+exports.getAllParsedResumes = async ({ userId, limit, offset = 0 }) => {
   const client = await pool.connect();
 
   try {
-    const totalResult = await client.query('SELECT COUNT(*)::int AS total FROM resume WHERE candidate_id IS NOT NULL');
+    const totalResult = await client.query(
+      'SELECT COUNT(*)::int AS total FROM resume WHERE candidate_id IS NOT NULL AND user_id = $1',
+      [userId]
+    );
     const resumeRows = await client.query(
       `
-        SELECT *
+        SELECT ${RESUME_COLUMNS}
         FROM resume
-        WHERE candidate_id IS NOT NULL
+        WHERE candidate_id IS NOT NULL AND user_id = $1
         ORDER BY resume_id DESC
-        LIMIT $1 OFFSET $2
+        LIMIT $2 OFFSET $3
       `,
-      [limit ?? null, offset ?? 0]
+      [userId, limit ?? null, offset ?? 0]
     );
 
     return {
@@ -1191,22 +1250,22 @@ exports.getAllParsedResumes = async ({ limit, offset = 0 } = {}) => {
   }
 };
 
-exports.getParsedResumeById = async (id) => {
-  const resumeId = Number(id);
-  if (!Number.isInteger(resumeId) || resumeId <= 0) {
-    return null;
-  }
-
-  return loadParsedResume(resumeId);
+exports.getParsedResumeById = async (id, userId) => {
+  const resumeId = toResumeId(id);
+  return resumeId ? loadParsedResume(resumeId, userId) : null;
 };
 
-exports.getResumeFile = async (id) => {
-  const resumeId = Number(id);
-  if (!Number.isInteger(resumeId) || resumeId <= 0) {
+/** Returns { name, mimeType, contents } (contents is null when the file is gone), or null if no such resume. */
+exports.getResumeFile = async (id, userId) => {
+  const resumeId = toResumeId(id);
+  if (!resumeId) {
     return null;
   }
 
-  const result = await pool.query('SELECT file_name, file_path FROM resume WHERE resume_id = $1', [resumeId]);
+  const result = await pool.query(
+    'SELECT file_name, file_type FROM resume WHERE resume_id = $1 AND user_id = $2',
+    [resumeId, userId]
+  );
   const resumeRow = result.rows[0];
 
   if (!resumeRow) {
@@ -1214,24 +1273,93 @@ exports.getResumeFile = async (id) => {
   }
 
   return {
-    path: resumeRow.file_path,
     name: resumeRow.file_name || 'resume',
-    exists: await fileExists(resumeRow.file_path),
+    mimeType: fromStoredFileType(resumeRow.file_type) || 'application/octet-stream',
+    contents: await loadResumeContents(resumeId, userId),
   };
+};
+
+const validateEditedData = (data) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw createHttpError(400, 'Request body must be the parsed resume data object.');
+  }
+
+  if (!isPresent(data.personalInfo?.name)) {
+    throw createHttpError(400, 'Candidate name is required.');
+  }
+
+  for (const key of ['skills', 'experience', 'education', 'projects', 'certifications']) {
+    if (data[key] !== undefined && !Array.isArray(data[key])) {
+      throw createHttpError(400, `${key} must be a list.`);
+    }
+  }
+};
+
+/**
+ * Saves manually corrected data for a parsed resume, replacing the stored values.
+ * Returns null when the resume does not exist for this user or has not been parsed.
+ */
+exports.updateParsedResume = async (id, userId, data) => {
+  const resumeId = toResumeId(id);
+  if (!resumeId) {
+    return null;
+  }
+
+  validateEditedData(data);
+
+  const updated = await withDbTransaction(async (client) => {
+    const resumeRow = await findResumeRow(client, resumeId, userId);
+    if (!resumeRow || !resumeRow.candidate_id) {
+      return false;
+    }
+
+    try {
+      await client.query(
+        `
+          UPDATE candidate SET
+            full_name = $1, email = $2, phone_number = $3, linkedin_url = $4,
+            github_url = $5, portfolio_url = $6, current_location = $7, summary = $8,
+            updated_at = NOW()
+          WHERE candidate_id = $9 AND user_id = $10
+        `,
+        [...candidateValues(data.personalInfo), resumeRow.candidate_id, userId]
+      );
+    } catch (error) {
+      if (error.code === '23505') {
+        throw createHttpError(409, 'Another candidate in your account already uses this email.');
+      }
+      throw error;
+    }
+
+    await replaceCandidateDetails(client, resumeRow.candidate_id, {
+      skills: data.skills || [],
+      experience: data.experience || [],
+      education: data.education || [],
+      projects: data.projects || [],
+      certifications: data.certifications || [],
+    });
+
+    return true;
+  });
+
+  return updated ? loadParsedResume(resumeId, userId) : null;
 };
 
 /**
  * Deletes a resume row and its file. The candidate is deleted too when no other resume
- * belongs to them. Returns false when the resume does not exist.
+ * belongs to them. Returns false when the resume does not exist for this user.
  */
-exports.deleteResume = async (id) => {
-  const resumeId = Number(id);
-  if (!Number.isInteger(resumeId) || resumeId <= 0) {
+exports.deleteResume = async (id, userId) => {
+  const resumeId = toResumeId(id);
+  if (!resumeId) {
     return false;
   }
 
   const deletedRow = await withDbTransaction(async (client) => {
-    const result = await client.query('DELETE FROM resume WHERE resume_id = $1 RETURNING *', [resumeId]);
+    const result = await client.query(
+      'DELETE FROM resume WHERE resume_id = $1 AND user_id = $2 RETURNING resume_id, candidate_id, file_path',
+      [resumeId, userId]
+    );
     const row = result.rows[0];
 
     if (row) {
@@ -1245,6 +1373,7 @@ exports.deleteResume = async (id) => {
     return false;
   }
 
+  // Only resumes uploaded before files moved into the database have a file on disk
   await removeFile(deletedRow.file_path);
   return true;
 };
@@ -1269,7 +1398,8 @@ exports.clearResumeStore = async () => {
       resume,
       candidate,
       skill,
-      parser_job
+      parser_job,
+      app_user
     RESTART IDENTITY CASCADE
   `);
 };

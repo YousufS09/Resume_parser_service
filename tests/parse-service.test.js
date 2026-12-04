@@ -27,6 +27,15 @@ describe('Parse Service', () => {
 
     });
 
+    test('extracts the same data from file contents (as stored in the database)', async () => {
+
+        const fromBuffer = await parseService.extractResumeData(await fs.readFile(samplePdf), 'application/pdf');
+        const fromPath = await parseService.extractResumeData(samplePdf, 'application/pdf');
+
+        expect(fromBuffer).toEqual(fromPath);
+
+    });
+
     test('throws 422 instead of saving placeholder data when the file cannot be read', async () => {
 
         const brokenFile = path.join(os.tmpdir(), `broken-${Date.now()}.pdf`);
